@@ -366,6 +366,13 @@ impl Markdown {
 }
 
 impl Component for Markdown {
+    fn popup_text(&self, area: Rect) -> Option<(Rect, std::borrow::Cow<'_, tui::text::Text<'_>>)> {
+        Some((
+            area.inner(Margin::all(1)),
+            std::borrow::Cow::Owned(self.parse(None)),
+        ))
+    }
+
     fn render(&mut self, area: Rect, surface: &mut Surface, cx: &mut Context) {
         use tui::widgets::{Paragraph, Widget, Wrap};
 
@@ -385,7 +392,10 @@ impl Component for Markdown {
 
         // TODO: account for tab width
         let max_text_width = (viewport.0.saturating_sub(padding)).min(120);
-        let (width, height) = crate::ui::text::required_size(&contents, max_text_width);
+        let (width, _) = crate::ui::text::required_size(&contents, max_text_width);
+        let (_, height) = tui::widgets::Paragraph::new(&contents)
+            .wrap(tui::widgets::Wrap { trim: false })
+            .required_size(width);
 
         Some((width + padding, height + padding))
     }

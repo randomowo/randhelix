@@ -4,6 +4,7 @@
 use helix_core::Position;
 use helix_view::graphics::{CursorKind, Rect};
 
+use arc_swap::access::DynAccess;
 use tui::buffer::Buffer as Surface;
 
 pub type Callback = Box<dyn FnOnce(&mut Compositor, &mut Context)>;
@@ -16,6 +17,7 @@ pub enum EventResult {
 }
 
 use crate::job::Jobs;
+use crate::keymap::{canonicalize_key, PopupCommand, PopupKeymap};
 use crate::ui::picker;
 use helix_view::Editor;
 
@@ -42,6 +44,14 @@ pub trait Component: Any + AnyComponent {
     fn handle_event(&mut self, _event: &Event, _ctx: &mut Context) -> EventResult {
         EventResult::Ignored(None)
     }
+
+    fn handle_popup_command(
+        &mut self,
+        _command: PopupCommand,
+        _cx: &mut Context,
+    ) -> Option<EventResult> {
+        None
+    }
     // , args: ()
 
     /// Should redraw? Useful for saving redraw cycles if we know component didn't change.
@@ -66,6 +76,11 @@ pub trait Component: Any + AnyComponent {
         None
     }
 
+    /// Full text and its drawing area for a popup that scrolls a wrapped paragraph.
+    fn popup_text(&self, _area: Rect) -> Option<(Rect, std::borrow::Cow<'_, tui::text::Text<'_>>)> {
+        None
+    }
+
     fn type_name(&self) -> &'static str {
         std::any::type_name::<Self>()
     }
@@ -78,16 +93,18 @@ pub trait Component: Any + AnyComponent {
 pub struct Compositor {
     layers: Vec<Box<dyn Component>>,
     area: Rect,
+    popup_keys: Box<dyn DynAccess<PopupKeymap>>,
 
     pub(crate) last_picker: Option<Box<dyn Component>>,
     pub(crate) full_redraw: bool,
 }
 
 impl Compositor {
-    pub fn new(area: Rect) -> Self {
+    pub fn new(area: Rect, popup_keys: Box<dyn DynAccess<PopupKeymap>>) -> Self {
         Self {
             layers: Vec::new(),
             area,
+            popup_keys,
             last_picker: None,
             full_redraw: false,
         }
@@ -152,12 +169,21 @@ impl Compositor {
 
         let mut callbacks = Vec::new();
         let mut consumed = false;
+        let popup_command = if let Event::Key(mut key) = *event {
+            canonicalize_key(&mut key);
+            self.popup_keys.load().get(&key).copied()
+        } else {
+            None
+        };
 
         // propagate events through the layers until we either find a layer that consumes it or we
         // run out of layers (event bubbling), starting at the front layer and then moving to the
         // background.
         for layer in self.layers.iter_mut().rev() {
-            match layer.handle_event(event, cx) {
+            let result = popup_command
+                .and_then(|command| layer.handle_popup_command(command, cx))
+                .unwrap_or_else(|| layer.handle_event(event, cx));
+            match result {
                 EventResult::Consumed(Some(callback)) => {
                     callbacks.push(callback);
                     consumed = true;

@@ -1,7 +1,12 @@
+mod selection;
+
+pub(super) use selection::{PopupBuffer, PopupSelection};
+
 use crate::{
     commands::Open,
     compositor::{Callback, Component, Context, Event, EventResult},
     ctrl, key,
+    keymap::PopupCommand,
 };
 use tui::{
     buffer::Buffer as Surface,
@@ -39,6 +44,7 @@ pub struct Popup<T: Component> {
     ignore_escape_key: bool,
     id: &'static str,
     has_scrollbar: bool,
+    selection: PopupSelection,
 }
 
 impl<T: Component> Popup<T> {
@@ -53,6 +59,7 @@ impl<T: Component> Popup<T> {
             ignore_escape_key: false,
             id,
             has_scrollbar: true,
+            selection: PopupSelection::default(),
         }
     }
 
@@ -117,6 +124,14 @@ impl<T: Component> Popup<T> {
 
     pub fn contents_mut(&mut self) -> &mut T {
         &mut self.contents
+    }
+
+    pub(super) fn is_selecting(&self) -> bool {
+        self.selection.is_active()
+    }
+
+    pub(super) fn scratch_buffer(&self) -> Option<PopupBuffer> {
+        self.selection.scratch_buffer()
     }
 
     pub fn area(&mut self, viewport: Rect, editor: &Editor) -> Rect {
@@ -259,7 +274,28 @@ impl<T: Component> Popup<T> {
 }
 
 impl<T: Component> Component for Popup<T> {
+    fn handle_popup_command(
+        &mut self,
+        command: PopupCommand,
+        _cx: &mut Context,
+    ) -> Option<EventResult> {
+        let buffer = self.scratch_buffer()?;
+        Some(match command {
+            PopupCommand::OpenPopupBuffer => {
+                let id = self.id;
+                EventResult::Consumed(Some(Box::new(move |compositor, cx| {
+                    compositor.remove(id);
+                    buffer.open(compositor, cx);
+                })))
+            }
+            PopupCommand::NoOp => EventResult::Consumed(None),
+        })
+    }
+
     fn handle_event(&mut self, event: &Event, cx: &mut Context) -> EventResult {
+        if self.selection.handle_event(event, cx.editor, true) {
+            return EventResult::Consumed(None);
+        }
         let key = match event {
             Event::Key(event) => *event,
             Event::Mouse(event) => return self.handle_mouse_event(event),
@@ -348,8 +384,25 @@ impl<T: Component> Component for Popup<T> {
             .scroll_half_pages
             .min(max_offset.div_ceil(half_page_size));
         let scroll = max_offset.min(self.scroll_half_pages * half_page_size);
+        let text_area = self.contents.popup_text(inner).map(|(area, text)| {
+            let scroll = self.selection.prepare_text(&text, area, scroll);
+            (area, scroll)
+        });
+        let scroll = text_area.map_or(scroll, |(_, scroll)| scroll);
         cx.scroll = Some(scroll);
         self.contents.render(inner, surface, cx);
+        let selection_area = match text_area {
+            Some((area, _)) => area,
+            None => {
+                let area = inner.clip_right(u16::from(
+                    is_menu || self.has_scrollbar && !render_borders && max_offset > 0,
+                ));
+                self.selection.capture(area, surface);
+                area
+            }
+        };
+        self.selection.highlight(selection_area, surface, cx.editor);
+        let scroll = scroll.min(max_offset);
 
         // render scrollbar if contents do not fit
         if self.has_scrollbar {

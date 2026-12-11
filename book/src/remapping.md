@@ -46,6 +46,18 @@ g = { a = "code_action" } # Maps `ga` to show possible code actions
 j = { k = "normal_mode" } # Maps `jk` to exit insert mode
 ```
 
+## Popup keys
+
+`[keys.popup]` applies while a popup is available. Bind a single key or
+modified key to `open_popup_buffer` or `no_op`. To replace the default
+`F6` shortcut for opening popup text in a scratch buffer:
+
+```toml
+[keys.popup]
+F6 = "no_op"
+F8 = "open_popup_buffer"
+```
+
 ## Minor modes
 
 Minor modes are accessed by pressing a key (usually from normal mode), giving access to dedicated bindings. Bindings

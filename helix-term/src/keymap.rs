@@ -8,7 +8,11 @@ use arc_swap::{
     access::{DynAccess, DynGuard},
     ArcSwap,
 };
-use helix_view::{document::Mode, info::Info, input::KeyEvent};
+use helix_view::{
+    document::Mode,
+    info::Info,
+    input::{KeyCode, KeyEvent, KeyModifiers},
+};
 use indexmap::IndexMap;
 use macros::key;
 use serde::Deserialize;
@@ -18,6 +22,31 @@ use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PopupCommand {
+    OpenPopupBuffer,
+    NoOp,
+}
+
+pub type PopupKeymap = HashMap<KeyEvent, PopupCommand>;
+
+pub(crate) fn default_popup_keymap() -> PopupKeymap {
+    HashMap::from([(
+        KeyEvent {
+            code: KeyCode::F(6),
+            modifiers: KeyModifiers::NONE,
+        },
+        PopupCommand::OpenPopupBuffer,
+    )])
+}
+
+pub(crate) fn canonicalize_key(key: &mut KeyEvent) {
+    if matches!(key.code, KeyCode::Char(_)) {
+        key.modifiers.remove(KeyModifiers::SHIFT);
+    }
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct KeyTrieNode {
@@ -286,6 +315,11 @@ impl Keymaps {
     /// Returns list of keys waiting to be disambiguated in current mode.
     pub fn pending(&self) -> &[KeyEvent] {
         &self.state
+    }
+
+    pub(crate) fn clear_pending(&mut self) {
+        self.state.clear();
+        self.sticky = None;
     }
 
     pub fn sticky(&self) -> Option<&KeyTrieNode> {

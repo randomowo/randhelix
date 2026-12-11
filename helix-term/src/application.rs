@@ -123,8 +123,11 @@ impl Application {
         let theme_mode = backend.get_theme_mode();
         let mut terminal = Terminal::new(backend)?;
         let area = terminal.size();
-        let mut compositor = Compositor::new(area);
         let config = Arc::new(ArcSwap::from_pointee(config));
+        let popup_keys = Box::new(Map::new(Arc::clone(&config), |config: &Config| {
+            &config.popup_keys
+        }));
+        let mut compositor = Compositor::new(area, popup_keys);
         let handlers = handlers::setup(config.clone());
         let mut editor = Editor::new(
             area,

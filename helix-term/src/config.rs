@@ -1,5 +1,5 @@
 use crate::keymap;
-use crate::keymap::{merge_keys, KeyTrie};
+use crate::keymap::{merge_keys, KeyTrie, PopupKeymap};
 use helix_loader::merge_toml_values;
 use helix_view::{document::Mode, theme};
 use serde::Deserialize;
@@ -13,6 +13,7 @@ use toml::de::Error as TomlError;
 pub struct Config {
     pub theme: Option<theme::Config>,
     pub keys: HashMap<Mode, KeyTrie>,
+    pub popup_keys: PopupKeymap,
     pub editor: helix_view::editor::Config,
 }
 
@@ -20,25 +21,37 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct ConfigRaw {
     pub theme: Option<theme::Config>,
-    #[serde(default, deserialize_with = "deserialize_mode_keymaps")]
-    pub keys: Option<HashMap<Mode, KeyTrie>>,
+    #[serde(default)]
+    keys: ConfiguredKeymaps,
     pub editor: Option<toml::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+struct ConfiguredKeymaps {
+    #[serde(default)]
+    popup: PopupKeymap,
+    #[serde(flatten, deserialize_with = "deserialize_mode_keymaps")]
+    modes: HashMap<Mode, KeyTrie>,
+}
+
+impl ConfiguredKeymaps {
+    fn apply(self, config: &mut Config) {
+        merge_keys(&mut config.keys, self.modes);
+        for (mut key, command) in self.popup {
+            keymap::canonicalize_key(&mut key);
+            config.popup_keys.insert(key, command);
+        }
+    }
 }
 
 /// Errors on `[keys]` entries like `normal = "move_char_left"`: each mode must be a table of
 /// key bindings.
-fn deserialize_mode_keymaps<'de, D>(
-    deserializer: D,
-) -> Result<Option<HashMap<Mode, KeyTrie>>, D::Error>
+fn deserialize_mode_keymaps<'de, D>(deserializer: D) -> Result<HashMap<Mode, KeyTrie>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let keys = Option::<HashMap<Mode, KeyTrie>>::deserialize(deserializer)?;
-    if let Some((mode, _)) = keys
-        .iter()
-        .flatten()
-        .find(|(_, keys)| keys.node().is_none())
-    {
+    let keys = HashMap::<Mode, KeyTrie>::deserialize(deserializer)?;
+    if let Some((mode, _)) = keys.iter().find(|(_, keys)| keys.node().is_none()) {
         return Err(serde::de::Error::custom(format!(
             "`keys.{mode}` must be a table of key bindings"
         )));
@@ -51,6 +64,7 @@ impl Default for Config {
         Config {
             theme: None,
             keys: keymap::default(),
+            popup_keys: keymap::default_popup_keymap(),
             editor: helix_view::editor::Config::default(),
         }
     }
@@ -88,14 +102,6 @@ impl Config {
             local.and_then(|file| toml::from_str(&file).map_err(ConfigLoadError::BadConfig));
         let res = match (global_config, local_config) {
             (Ok(global), Ok(local)) => {
-                let mut keys = keymap::default();
-                if let Some(global_keys) = global.keys {
-                    merge_keys(&mut keys, global_keys)
-                }
-                if let Some(local_keys) = local.keys {
-                    merge_keys(&mut keys, local_keys)
-                }
-
                 let editor = match (global.editor, local.editor) {
                     (None, None) => helix_view::editor::Config::default(),
                     (None, Some(val)) | (Some(val), None) => {
@@ -106,11 +112,14 @@ impl Config {
                         .map_err(ConfigLoadError::BadConfig)?,
                 };
 
-                Config {
+                let mut config = Config {
                     theme: local.theme.or(global.theme),
-                    keys,
                     editor,
-                }
+                    ..Config::default()
+                };
+                global.keys.apply(&mut config);
+                local.keys.apply(&mut config);
+                config
             }
             // if any configs are invalid return that first
             (_, Err(ConfigLoadError::BadConfig(err)))
@@ -118,18 +127,16 @@ impl Config {
                 return Err(ConfigLoadError::BadConfig(err))
             }
             (Ok(config), Err(_)) | (Err(_), Ok(config)) => {
-                let mut keys = keymap::default();
-                if let Some(keymap) = config.keys {
-                    merge_keys(&mut keys, keymap);
-                }
-                Config {
+                let mut resolved = Config {
                     theme: config.theme,
-                    keys,
                     editor: config.editor.map_or_else(
                         || Ok(helix_view::editor::Config::default()),
                         |val| val.try_into().map_err(ConfigLoadError::BadConfig),
                     )?,
-                }
+                    ..Config::default()
+                };
+                config.keys.apply(&mut resolved);
+                resolved
             }
 
             // these are just two io errors return the one for the global config
@@ -181,6 +188,37 @@ mod tests {
         fn load_test(config: &str) -> Config {
             Config::load(Ok(&config.to_owned()), Err(ConfigLoadError::default())).unwrap()
         }
+    }
+
+    #[test]
+    fn popup_keybindings_merge_with_defaults_and_workspace_overrides() {
+        use crate::keymap::PopupCommand;
+
+        let defaults = Config::load_test("");
+        let f6 = "F6".parse().unwrap();
+        assert_eq!(defaults.popup_keys[&f6], PopupCommand::OpenPopupBuffer);
+
+        let global = r#"
+            [keys.normal]
+            F8 = "move_line_down"
+
+            [keys.popup]
+            C-S-o = "open_popup_buffer"
+        "#;
+        let local = r#"
+            [keys.popup]
+            F6 = "no_op"
+        "#;
+        let config = Config::load(Ok(&global.to_owned()), Ok(local.to_owned())).unwrap();
+        assert_eq!(
+            config.popup_keys[&"C-O".parse().unwrap()],
+            PopupCommand::OpenPopupBuffer
+        );
+        assert_eq!(config.popup_keys[&f6], PopupCommand::NoOp);
+        assert_eq!(
+            config.keys,
+            Config::load_test("[keys.normal]\nF8 = \"move_line_down\"").keys
+        );
     }
 
     #[test]

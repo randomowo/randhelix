@@ -31,6 +31,10 @@ impl From<tui::text::Text<'static>> for Text {
 }
 
 impl Component for Text {
+    fn popup_text(&self, area: Rect) -> Option<(Rect, std::borrow::Cow<'_, tui::text::Text<'_>>)> {
+        Some((area, std::borrow::Cow::Borrowed(&self.contents)))
+    }
+
     fn render(&mut self, area: Rect, surface: &mut Surface, cx: &mut Context) {
         Paragraph::new(&self.contents)
             .wrap(Wrap { trim: false })

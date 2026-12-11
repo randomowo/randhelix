@@ -6,13 +6,18 @@ use tui::{
     widgets::{Block, Widget as _},
 };
 
-use crate::compositor::{Component, Context, Event, EventResult};
+use crate::{
+    compositor::{Component, Context, Event, EventResult},
+    key,
+    keymap::PopupCommand,
+};
 
-use super::{menu::Item, Menu, PromptEvent, Text};
+use super::{menu::Item, popup::PopupSelection, Menu, PromptEvent, Text};
 
 pub struct Select<T: Item> {
     message: Text,
     options: Menu<T>,
+    selection: PopupSelection,
 }
 
 impl<T: Item> Select<T> {
@@ -38,12 +43,39 @@ impl<T: Item> Select<T> {
         Self {
             message,
             options: menu,
+            selection: PopupSelection::default(),
         }
     }
 }
 
 impl<T: Item> Component for Select<T> {
+    fn handle_popup_command(
+        &mut self,
+        command: PopupCommand,
+        cx: &mut Context,
+    ) -> Option<EventResult> {
+        let buffer = self.selection.scratch_buffer()?;
+        if command == PopupCommand::NoOp {
+            return Some(EventResult::Consumed(None));
+        }
+        let EventResult::Consumed(close) = self.options.handle_event(&Event::Key(key!(Esc)), cx)
+        else {
+            return None;
+        };
+        Some(EventResult::Consumed(Some(Box::new(
+            move |compositor, cx| {
+                if let Some(close) = close {
+                    close(compositor, cx);
+                }
+                buffer.open(compositor, cx);
+            },
+        ))))
+    }
+
     fn handle_event(&mut self, event: &Event, cx: &mut Context) -> EventResult {
+        if self.selection.handle_event(event, cx.editor, true) {
+            return EventResult::Consumed(None);
+        }
         self.options.handle_event(event, cx)
     }
 
@@ -95,10 +127,14 @@ impl<T: Item> Component for Select<T> {
         BLOCK.render(message_box, surface);
         // Add horizontal padding so the message isn't too close to the border.
         let message_area = BLOCK.inner(message_box).clip_left(1).clip_right(1);
+        cx.scroll = None;
         self.message.render(message_area, surface, cx);
 
         // Options menu
         let menu_area = area.clip_top(message_box_height);
         self.options.render(menu_area, surface, cx);
+        self.selection
+            .capture_regions(area, surface, &[message_area, menu_area.clip_right(1)]);
+        self.selection.highlight(area, surface, cx.editor);
     }
 }

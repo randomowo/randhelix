@@ -10,8 +10,7 @@ use tui::widgets::{BorderType, Paragraph, Widget, Wrap};
 
 use crate::compositor::{Component, Context, EventResult};
 
-use crate::alt;
-use crate::ui::Markdown;
+use crate::{alt, ui::Markdown};
 
 pub struct Hover {
     active_index: usize,
@@ -95,20 +94,30 @@ impl Component for Hover {
         }
 
         // hover content
-        let contents = contents.parse(Some(&cx.editor.theme));
         let contents_area = area.clip_top(if self.has_header() {
             HEADER_HEIGHT + SEPARATOR_HEIGHT
         } else {
             0
         });
-        let contents_para = Paragraph::new(&contents)
+        let contents = contents.parse(Some(&cx.editor.theme));
+        Paragraph::new(&contents)
             .wrap(Wrap { trim: false })
-            .scroll((cx.scroll.unwrap_or_default() as u16, 0));
-        contents_para.render(contents_area, surface);
+            .scroll((cx.scroll.unwrap_or_default() as u16, 0))
+            .render(contents_area, surface);
+    }
+
+    fn popup_text(&self, area: Rect) -> Option<(Rect, std::borrow::Cow<'_, tui::text::Text<'_>>)> {
+        let area = area.inner(Margin::all(1));
+        let area = area.clip_top(if self.has_header() {
+            HEADER_HEIGHT + SEPARATOR_HEIGHT
+        } else {
+            0
+        });
+        Some((area, std::borrow::Cow::Owned(self.content().1.parse(None))))
     }
 
     fn required_size(&mut self, viewport: (u16, u16)) -> Option<(u16, u16)> {
-        let max_text_width = viewport.0.saturating_sub(PADDING_HORIZONTAL).clamp(10, 120);
+        let max_text_width = viewport.0.saturating_sub(PADDING_HORIZONTAL);
 
         let (header, contents) = self.content();
 
@@ -122,10 +131,12 @@ impl Component for Hover {
             .unwrap_or_default();
 
         let contents = contents.parse(None);
-        let (content_width, content_height) =
-            crate::ui::text::required_size(&contents, max_text_width);
+        let (content_width, _) = crate::ui::text::required_size(&contents, max_text_width);
 
         let width = PADDING_HORIZONTAL + header_width.max(content_width);
+        let (_, content_height) = Paragraph::new(&contents)
+            .wrap(Wrap { trim: false })
+            .required_size(width - PADDING_HORIZONTAL);
         let height = if self.has_header() {
             PADDING_TOP + HEADER_HEIGHT + SEPARATOR_HEIGHT + content_height + PADDING_BOTTOM
         } else {
@@ -135,7 +146,7 @@ impl Component for Hover {
         Some((width, height))
     }
 
-    fn handle_event(&mut self, event: &Event, _ctx: &mut Context) -> EventResult {
+    fn handle_event(&mut self, event: &Event, _cx: &mut Context) -> EventResult {
         let Event::Key(event) = event else {
             return EventResult::Ignored(None);
         };

@@ -334,6 +334,31 @@ Displays documentation for item under cursor. Remapping currently not supported.
 | `Ctrl-u` | Scroll up   |
 | `Ctrl-d` | Scroll down |
 
+Press `Alt-v` to select text in a popup, including in insert mode. In normal
+and select mode, popups such as hover and shell output also accept `v`.
+In completion, `Alt-v` selects the menu and `Alt-Shift-v` selects the
+documentation pane.
+
+Press `F6` to open the popup text in a scratch split with the regular editor
+keymaps. Remap `open_popup_buffer` in `[keys.popup]`. Scrollable text popups
+include offscreen text. During completion, this shortcut opens the
+documentation if available. Start selecting the completion menu with `Alt-v`
+first to open the menu text instead.
+
+Selection starts at the first visible character. Move to a new starting point
+and press `v` again to place the selection anchor there. Scrollable text
+popups follow the selection cursor. Menus, info boxes, and diagnostic overlays
+copy their displayed rows.
+
+| Key | Action while selecting |
+| --- | --- |
+| `h`, `j`, `k`, `l` or arrow keys | Extend or shrink the selection |
+| `0`, `$` or `Home`, `End` | Move to the start or end of the displayed row |
+| `Ctrl-u`, `Ctrl-d` | Move the selection by half a page |
+| `y` | Yank to the default yank register |
+| `Y` | Yank to the system clipboard |
+| `Esc` | Cancel selection |
+
 ##### Completion Menu
 
 Displays documentation for the selected completion item. Remapping currently not supported.

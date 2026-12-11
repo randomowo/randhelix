@@ -1,6 +1,11 @@
 use crate::handlers::completion::LspCompletionItem;
 use crate::ui::{menu, Markdown, Menu, Popup, PromptEvent};
 use crate::{
+    alt,
+    keymap::canonicalize_key,
+    ui::popup::{PopupBuffer, PopupSelection},
+};
+use crate::{
     compositor::{Component, Context, Event, EventResult},
     handlers::completion::{
         trigger_auto_completion, CompletionItem, CompletionResponse, ResolveHandler,
@@ -119,6 +124,7 @@ impl menu::Item for CompletionItem {
 /// Wraps a Menu.
 pub struct Completion {
     popup: Popup<Menu<CompletionItem>>,
+    doc_selection: PopupSelection,
     #[allow(dead_code)]
     trigger_offset: usize,
     filter: String,
@@ -329,6 +335,7 @@ impl Completion {
         let fragment = doc.text().slice(start_offset..cursor);
         let mut completion = Self {
             popup,
+            doc_selection: PopupSelection::default(),
             trigger_offset,
             // TODO: expand nucleo api to allow moving straight to a Utf32String here
             // and avoid allocation during matching
@@ -477,10 +484,33 @@ impl Completion {
     pub fn area(&mut self, viewport: Rect, editor: &Editor) -> Rect {
         self.popup.area(viewport, editor)
     }
+
+    pub(super) fn scratch_buffer(&self) -> Option<PopupBuffer> {
+        if self.popup.is_selecting() {
+            self.popup.scratch_buffer()
+        } else {
+            self.doc_selection
+                .scratch_buffer()
+                .or_else(|| self.popup.scratch_buffer())
+        }
+    }
 }
 
 impl Component for Completion {
     fn handle_event(&mut self, event: &Event, cx: &mut Context) -> EventResult {
+        if self.popup.is_selecting() {
+            return self.popup.handle_event(event, cx);
+        }
+        if self.doc_selection.is_active() {
+            if self.doc_selection.handle_event(event, cx.editor, false) {
+                return EventResult::Consumed(None);
+            }
+        } else if let Event::Key(mut key) = *event {
+            canonicalize_key(&mut key);
+            if key == alt!('V') && self.doc_selection.start() {
+                return EventResult::Consumed(None);
+            }
+        }
         self.popup.handle_event(event, cx)
     }
 
@@ -494,7 +524,10 @@ impl Component for Completion {
         // if we have a selection, render a markdown popup on top/below with info
         let option = match self.popup.contents_mut().selection_mut() {
             Some(option) => option,
-            None => return,
+            None => {
+                self.doc_selection.reset();
+                return;
+            }
         };
         if let CompletionItem::Lsp(option) = option {
             self.resolve_handler.ensure_item_resolved(cx.editor, option);
@@ -505,6 +538,7 @@ impl Component for Completion {
         // option.documentation
 
         let Some(coords) = cx.editor.cursor().0 else {
+            self.doc_selection.reset();
             return;
         };
         let cursor_pos = coords.row as u16;
@@ -542,10 +576,14 @@ impl Component for Completion {
                     // TODO: set language based on doc scope
                     markdowned(language, option.item.detail.as_deref(), None)
                 }
-                None => return,
+                None => {
+                    self.doc_selection.reset();
+                    return;
+                }
             },
             CompletionItem::Other(option) => {
                 let Some(doc) = option.documentation.as_deref() else {
+                    self.doc_selection.reset();
                     return;
                 };
                 markdowned(language, None, Some(doc))
@@ -583,6 +621,7 @@ impl Component for Completion {
                 (0, avail_height_above)
             };
             if avail_height <= 1 {
+                self.doc_selection.reset();
                 return;
             }
 
@@ -598,7 +637,10 @@ impl Component for Completion {
             Widget::render(Block::bordered(), doc_area, surface);
         }
 
+        let (text_area, text) = markdown_doc.popup_text(doc_area).unwrap();
+        cx.scroll = Some(self.doc_selection.prepare_text(&text, text_area, 0));
         markdown_doc.render(doc_area, surface, cx);
+        self.doc_selection.highlight(text_area, surface, cx.editor);
     }
 }
 fn lsp_item_to_transaction(

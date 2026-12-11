@@ -4,9 +4,10 @@ use crate::{
     events::{OnModeSwitch, PostCommand},
     handlers::completion::CompletionItem,
     key,
-    keymap::{KeymapResult, Keymaps},
+    keymap::{canonicalize_key, KeymapResult, Keymaps, PopupCommand},
     ui::{
         document::{render_document, LinePos, TextRenderer},
+        popup::PopupSelection,
         statusline,
         text_decorations::{self, Decoration, DecorationManager, InlineDiagnostics},
         Completion, ProgressSpinners,
@@ -41,6 +42,8 @@ pub struct EditorView {
     pseudo_pending: Vec<KeyEvent>,
     pub(crate) last_insert: (commands::MappableCommand, Vec<InsertEvent>),
     pub(crate) completion: Option<Completion>,
+    info_selection: PopupSelection,
+    diagnostics_selection: PopupSelection,
     spinners: ProgressSpinners,
     /// Tracks if the terminal window is focused by reaction to terminal focus events
     terminal_focused: bool,
@@ -58,6 +61,47 @@ pub enum InsertEvent {
 }
 
 impl EditorView {
+    pub(super) fn prepare_popup_buffer(
+        &mut self,
+        context: &mut Context,
+    ) -> Vec<crate::compositor::Callback> {
+        let editor = &mut *context.editor;
+        if self.completion.is_some() {
+            self.clear_completion(editor);
+        }
+        self.on_next_key = None;
+        self.pseudo_pending.clear();
+        self.keymaps.clear_pending();
+        self.info_selection.reset();
+        self.diagnostics_selection.reset();
+        editor.autoinfo = None;
+        editor.count = None;
+        editor.selected_register = None;
+
+        let old_mode = editor.mode();
+        editor.enter_normal_mode();
+        let (view, doc) = current!(editor);
+        doc.append_changes_to_history(view);
+        if old_mode == Mode::Normal {
+            return Vec::new();
+        }
+
+        let mut cx = commands::Context {
+            editor,
+            count: None,
+            register: None,
+            callback: Vec::new(),
+            on_next_key_callback: None,
+            jobs: context.jobs,
+        };
+        helix_event::dispatch(OnModeSwitch {
+            old_mode,
+            new_mode: Mode::Normal,
+            cx: &mut cx,
+        });
+        cx.callback
+    }
+
     pub fn new(keymaps: Keymaps) -> Self {
         Self {
             keymaps,
@@ -65,6 +109,8 @@ impl EditorView {
             pseudo_pending: Vec::new(),
             last_insert: (commands::MappableCommand::normal_mode, Vec::new()),
             completion: None,
+            info_selection: PopupSelection::default(),
+            diagnostics_selection: PopupSelection::default(),
             spinners: ProgressSpinners::default(),
             terminal_focused: true,
         }
@@ -75,7 +121,7 @@ impl EditorView {
     }
 
     pub fn render_view(
-        &self,
+        &mut self,
         editor: &Editor,
         doc: &Document,
         view: &View,
@@ -244,7 +290,16 @@ impl EditorView {
         if config.inline_diagnostics.disabled()
             && config.end_of_line_diagnostics == DiagnosticFilter::Disable
         {
-            Self::render_diagnostics(doc, view, inner, surface, theme);
+            Self::render_diagnostics(
+                doc,
+                view,
+                inner,
+                surface,
+                editor,
+                is_focused.then_some(&mut self.diagnostics_selection),
+            );
+        } else if is_focused {
+            self.diagnostics_selection.reset();
         }
 
         let statusline_area = view
@@ -789,12 +844,13 @@ impl EditorView {
         }
     }
 
-    pub fn render_diagnostics(
+    fn render_diagnostics(
         doc: &Document,
         view: &View,
         viewport: Rect,
         surface: &mut Surface,
-        theme: &Theme,
+        editor: &Editor,
+        selection: Option<&mut PopupSelection>,
     ) {
         use helix_core::diagnostic::Severity;
         use tui::{
@@ -812,6 +868,7 @@ impl EditorView {
             diagnostic.range.start <= cursor && diagnostic.range.end >= cursor
         });
 
+        let theme = &editor.theme;
         let warning = theme.get("warning");
         let error = theme.get("error");
         let info = theme.get("info");
@@ -840,16 +897,36 @@ impl EditorView {
             }
         }
 
+        if lines.is_empty() {
+            if let Some(selection) = selection {
+                selection.reset();
+            }
+            return;
+        }
         let text = Text::from(lines);
         let paragraph = Paragraph::new(&text)
             .alignment(Alignment::Right)
             .wrap(Wrap { trim: true });
         let width = 100.min(viewport.width);
-        let height = 15.min(viewport.height);
-        paragraph.render(
-            Rect::new(viewport.right() - width, viewport.y + 1, width, height),
-            surface,
-        );
+        let height = 15.min(viewport.height.saturating_sub(1));
+        let area = Rect::new(viewport.right() - width, viewport.y + 1, width, height);
+        if let Some(selection) = selection {
+            // Render separately so the selection never includes the editor text behind the diagnostics.
+            let mut diagnostics = Surface::empty(area);
+            paragraph.render(area, &mut diagnostics);
+            selection.capture_right_aligned(&diagnostics);
+            let empty = tui::buffer::Cell::default();
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    if diagnostics[(x, y)] != empty {
+                        surface[(x, y)] = diagnostics[(x, y)].clone();
+                    }
+                }
+            }
+            selection.highlight(area, surface, editor);
+        } else {
+            paragraph.render(area, surface);
+        }
     }
 
     /// Apply the highlighting on the lines where a cursor is active
@@ -1465,11 +1542,58 @@ impl EditorView {
 }
 
 impl Component for EditorView {
+    fn handle_popup_command(
+        &mut self,
+        command: PopupCommand,
+        _context: &mut Context,
+    ) -> Option<EventResult> {
+        let buffer = if self.info_selection.is_active() {
+            self.info_selection.scratch_buffer()
+        } else if self.diagnostics_selection.is_active() {
+            self.diagnostics_selection.scratch_buffer()
+        } else {
+            self.completion
+                .as_ref()
+                .and_then(Completion::scratch_buffer)
+                .or_else(|| self.info_selection.scratch_buffer())
+                .or_else(|| self.diagnostics_selection.scratch_buffer())
+        }?;
+        Some(match command {
+            PopupCommand::OpenPopupBuffer => {
+                EventResult::Consumed(Some(Box::new(move |compositor, cx| {
+                    buffer.open(compositor, cx);
+                })))
+            }
+            PopupCommand::NoOp => EventResult::Consumed(None),
+        })
+    }
+
     fn handle_event(
         &mut self,
         event: &Event,
         context: &mut crate::compositor::Context,
     ) -> EventResult {
+        if self.diagnostics_selection.is_active()
+            && self
+                .diagnostics_selection
+                .handle_event(event, context.editor, false)
+        {
+            return EventResult::Consumed(None);
+        }
+        if context.editor.autoinfo.is_some()
+            && self
+                .info_selection
+                .handle_event(event, context.editor, false)
+        {
+            return EventResult::Consumed(None);
+        }
+        if self.completion.is_none()
+            && self
+                .diagnostics_selection
+                .handle_event(event, context.editor, false)
+        {
+            return EventResult::Consumed(None);
+        }
         let mut cx = commands::Context {
             editor: context.editor,
             count: None,
@@ -1686,11 +1810,13 @@ impl Component for EditorView {
             self.render_view(cx.editor, doc, view, area, surface, is_focused);
         }
 
-        if config.auto_info {
-            if let Some(mut info) = cx.editor.autoinfo.take() {
-                info.render(area, surface, cx);
-                cx.editor.autoinfo = Some(info)
-            }
+        if let Some(info) = cx.editor.autoinfo.take_if(|_| config.auto_info) {
+            let inner = super::info::render(&info, area, surface, cx);
+            self.info_selection.capture(inner, surface);
+            self.info_selection.highlight(inner, surface, cx.editor);
+            cx.editor.autoinfo = Some(info);
+        } else {
+            self.info_selection.reset();
         }
 
         let key_width = 15u16; // for showing pending keys
@@ -1787,15 +1913,5 @@ impl Component for EditorView {
             }
             cursor => cursor,
         }
-    }
-}
-
-fn canonicalize_key(key: &mut KeyEvent) {
-    if let KeyEvent {
-        code: KeyCode::Char(_),
-        modifiers: _,
-    } = key
-    {
-        key.modifiers.remove(KeyModifiers::SHIFT)
     }
 }

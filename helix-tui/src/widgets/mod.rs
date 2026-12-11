@@ -18,6 +18,7 @@ mod table;
 pub use self::block::{Block, BorderType};
 // pub use self::list::{List, ListItem, ListState};
 pub use self::paragraph::{Paragraph, Wrap};
+pub use self::reflow::{LineComposer, WordWrapper};
 pub use self::table::{Cell, Row, Table, TableState};
 
 use crate::buffer::Buffer;
