@@ -2,7 +2,8 @@ use crate::{
     annotations::diagnostics::{DiagnosticFilter, InlineDiagnosticsConfig},
     clipboard::ClipboardProvider,
     document::{
-        DocumentOpenError, DocumentSavedEventFuture, DocumentSavedEventResult, Mode, SavePoint,
+        AutoReload, DocumentOpenError, DocumentSavedEventFuture, DocumentSavedEventResult, Mode,
+        SavePoint,
     },
     events::{DocumentDidClose, DocumentDidOpen, DocumentFocusLost},
     graphics::{CursorKind, Rect},
@@ -66,6 +67,10 @@ use arc_swap::{
 
 pub const DIR_STACK_CAP: usize = 10;
 pub const DEFAULT_AUTO_SAVE_DELAY: u64 = 3000;
+
+mod file_watcher;
+
+use file_watcher::FileWatcher;
 
 fn deserialize_duration_millis<'de, D>(deserializer: D) -> Result<Duration, D::Error>
 where
@@ -311,6 +316,8 @@ pub struct Config {
     pub cursorline: bool,
     /// Highlight the columns cursors are currently on. Defaults to false.
     pub cursorcolumn: bool,
+    /// Show Git blame at the end of the primary cursor's line. Defaults to false.
+    pub inline_blame: bool,
     #[serde(deserialize_with = "deserialize_gutter_seq_or_struct")]
     pub gutters: GutterConfig,
     /// Middle click paste support. Defaults to true.
@@ -338,6 +345,8 @@ pub struct Config {
     /// Time delay defaults to false with 3000ms delay. Focus lost defaults to false.
     #[serde(deserialize_with = "deserialize_auto_save")]
     pub auto_save: AutoSave,
+    /// Reload unmodified buffers when their source files change on disk. Defaults to false.
+    pub auto_reload: bool,
     /// Set a global text_width
     pub text_width: usize,
     /// Time in milliseconds since last keypress before idle timers trigger.
@@ -1163,6 +1172,7 @@ impl Default for Config {
             line_number: LineNumber::Absolute,
             cursorline: false,
             cursorcolumn: false,
+            inline_blame: false,
             gutters: GutterConfig::default(),
             middle_click_paste: true,
             auto_pairs: AutoPairConfig::default(),
@@ -1172,6 +1182,7 @@ impl Default for Config {
             auto_format: true,
             default_yank_register: '"',
             auto_save: AutoSave::default(),
+            auto_reload: false,
             idle_timeout: Duration::from_millis(250),
             completion_timeout: Duration::from_millis(250),
             preview_completion_insert: true,
@@ -1252,6 +1263,7 @@ pub struct Editor {
     pub tree: Tree,
     pub next_document_id: DocumentId,
     pub documents: BTreeMap<DocumentId, Document>,
+    file_watcher: Option<FileWatcher>,
 
     // We Flatten<> to resolve the inner DocumentSavedEventFuture. For that we need a stream of streams, hence the Once<>.
     // https://stackoverflow.com/a/66875668
@@ -1326,6 +1338,7 @@ pub type Motion = Box<dyn Fn(&mut Editor)>;
 #[derive(Debug)]
 pub enum EditorEvent {
     DocumentSaved(DocumentSavedEventResult),
+    FilesChanged(HashSet<DocumentId>),
     ConfigEvent(ConfigEvent),
     LanguageServerMessage((LanguageServerId, Call)),
     DebuggerEvent((DebugAdapterId, dap::Payload)),
@@ -1401,11 +1414,13 @@ impl Editor {
         // HAXX: offset the render area height by 1 to account for prompt/commandline
         area.height -= 1;
 
-        Self {
+        let auto_reload = conf.auto_reload;
+        let mut editor = Self {
             mode: Mode::Normal,
             tree: Tree::new(area),
             next_document_id: DocumentId::default(),
             documents: BTreeMap::new(),
+            file_watcher: None,
             saves: HashMap::new(),
             save_queue: SelectAll::new(),
             write_count: 0,
@@ -1444,7 +1459,9 @@ impl Editor {
             cursor_cache: CursorCache::default(),
             dir_stack: VecDeque::with_capacity(DIR_STACK_CAP),
             workspace_trust,
-        }
+        };
+        editor.configure_file_watcher(auto_reload);
+        editor
     }
 
     pub fn popup_border(&self) -> bool {
@@ -1483,6 +1500,14 @@ impl Editor {
     /// relevant members.
     pub fn refresh_config(&mut self, old_config: &Config) {
         let config = self.config();
+        if old_config.auto_reload != config.auto_reload {
+            self.configure_file_watcher(config.auto_reload);
+        }
+        if old_config.inline_blame && !config.inline_blame {
+            for doc in self.documents_mut() {
+                doc.clear_blame();
+            }
+        }
         self.auto_pairs = (&config.auto_pairs).into();
         self.reset_idle_timer();
         self._refresh();
@@ -1491,6 +1516,26 @@ impl Editor {
             old: old_config,
             new: &config,
         })
+    }
+
+    fn configure_file_watcher(&mut self, enabled: bool) {
+        self.file_watcher = if enabled {
+            match FileWatcher::new() {
+                Ok(watcher) => Some(watcher),
+                Err(err) => {
+                    self.set_warning(format!("Could not start auto-reload: {err}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    }
+
+    fn invalidate_file_watches(&mut self) {
+        if let Some(watcher) = &mut self.file_watcher {
+            watcher.paths_dirty = true;
+        }
     }
 
     pub fn clear_idle_timer(&mut self) {
@@ -1774,7 +1819,82 @@ impl Editor {
         doc.language_servers.clear();
         doc.set_path(Some(path));
         doc.detect_editor_config();
+        self.invalidate_file_watches();
         self.refresh_doc_language(doc_id)
+    }
+
+    pub fn reload_document(&mut self, id: DocumentId, view_id: ViewId) -> anyhow::Result<()> {
+        let doc = doc_mut!(self, &id);
+        let trust_full = self
+            .workspace_trust
+            .query(doc.workspace_root(), TrustQuery::Git)
+            .is_trusted();
+        let view = view_mut!(self, view_id);
+        doc.reload(view, &self.diff_providers, trust_full)?;
+        self.finish_reload(id);
+        Ok(())
+    }
+
+    pub fn reload_changed_files(&mut self, ids: HashSet<DocumentId>) -> bool {
+        let mut redraw = false;
+        let mut warnings = Vec::new();
+        for id in ids {
+            let Some(doc) = self.documents.get_mut(&id) else {
+                continue;
+            };
+            if doc.path().is_none() {
+                continue;
+            }
+
+            let view_id = self
+                .tree
+                .views()
+                .filter(|(view, _)| view.doc == id)
+                .max_by_key(|(_, focused)| *focused)
+                .map(|(view, _)| view.id)
+                .or_else(|| doc.selections().keys().next().copied())
+                .unwrap_or(self.tree.focus);
+            let view = view_mut!(self, view_id);
+            let trust_full = self
+                .workspace_trust
+                .query(doc.workspace_root(), TrustQuery::Git)
+                .is_trusted();
+            match doc.auto_reload(view, &self.diff_providers, trust_full) {
+                Ok(AutoReload::Unchanged) => {}
+                Ok(AutoReload::Reloaded) => {
+                    self.finish_reload(id);
+                    redraw = true;
+                }
+                Ok(AutoReload::Conflict) => {
+                    warnings.push(format!(
+                        "{} changed on disk with unsaved edits",
+                        doc.display_name()
+                    ));
+                }
+                Ok(AutoReload::Missing) => {
+                    warnings.push(format!("{} was removed from disk", doc.display_name()));
+                }
+                Err(err) => log::warn!("Could not auto-reload {}: {err}", doc.display_name()),
+            }
+        }
+        if !warnings.is_empty() {
+            self.set_warning(warnings.join(". "));
+            redraw = true;
+        }
+        redraw
+    }
+
+    fn finish_reload(&mut self, id: DocumentId) {
+        let scrolloff = self.config().scrolloff;
+        let doc = doc_mut!(self, &id);
+        for (view, _) in self.tree.views().filter(|(view, _)| view.doc == id) {
+            view.ensure_cursor_in_view(doc, scrolloff);
+        }
+        if let Some(path) = doc.path() {
+            self.language_servers
+                .file_event_handler
+                .file_changed(path.to_owned());
+        }
     }
 
     pub fn refresh_doc_language(&mut self, doc_id: DocumentId) {
@@ -2026,6 +2146,7 @@ impl Editor {
             DocumentId(unsafe { NonZeroUsize::new_unchecked(self.next_document_id.0.get() + 1) });
         doc.id = id;
         self.documents.insert(id, doc);
+        self.invalidate_file_watches();
 
         let (save_sender, save_receiver) = tokio::sync::mpsc::unbounded_channel();
         self.saves.insert(id, save_sender);
@@ -2178,6 +2299,7 @@ impl Editor {
         }
 
         let doc = self.documents.remove(&doc_id).unwrap();
+        self.invalidate_file_watches();
 
         // If the document we removed was visible in all views, we will have no more views. We don't
         // want to close the editor just for a simple buffer close, so we need to create a new view
@@ -2437,6 +2559,9 @@ impl Editor {
     }
 
     pub async fn wait_event(&mut self) -> EditorEvent {
+        if let Some(watcher) = &mut self.file_watcher {
+            watcher.sync_paths(&self.documents);
+        }
         // the loop only runs once or twice and would be better implemented with a recursion + const generic
         // however due to limitations with async functions that can not be implemented right now
         loop {
@@ -2449,6 +2574,10 @@ impl Editor {
                 }
                 Some(config_event) = self.config_events.1.recv() => {
                     return EditorEvent::ConfigEvent(config_event)
+                }
+                ids = async { self.file_watcher.as_mut().unwrap().next_batch().await },
+                    if self.file_watcher.is_some() && self.write_count == 0 => {
+                    return EditorEvent::FilesChanged(ids)
                 }
                 Some(message) = self.language_servers.incoming.next() => {
                     return EditorEvent::LanguageServerMessage(message)
@@ -2492,7 +2621,7 @@ impl Editor {
                 };
 
                 let doc = doc_mut!(self, &save_event.doc_id);
-                doc.set_last_saved_revision(save_event.revision, save_event.save_time);
+                doc.mark_saved(&save_event);
             }
         }
 

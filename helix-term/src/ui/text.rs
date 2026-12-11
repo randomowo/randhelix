@@ -1,5 +1,6 @@
 use crate::compositor::{Component, Context};
 use tui::buffer::Buffer as Surface;
+use tui::widgets::{Paragraph, Widget, Wrap};
 
 use helix_view::graphics::Rect;
 
@@ -30,20 +31,18 @@ impl From<tui::text::Text<'static>> for Text {
 }
 
 impl Component for Text {
-    fn render(&mut self, area: Rect, surface: &mut Surface, _cx: &mut Context) {
-        use tui::widgets::{Paragraph, Widget, Wrap};
-
-        let par = Paragraph::new(&self.contents).wrap(Wrap { trim: false });
-        // .scroll(x, y) offsets
-
-        par.render(area, surface);
+    fn render(&mut self, area: Rect, surface: &mut Surface, cx: &mut Context) {
+        Paragraph::new(&self.contents)
+            .wrap(Wrap { trim: false })
+            .scroll((cx.scroll.unwrap_or_default() as u16, 0))
+            .render(area, surface);
     }
 
     fn required_size(&mut self, viewport: (u16, u16)) -> Option<(u16, u16)> {
         if viewport != self.viewport {
-            let width = std::cmp::min(self.contents.width() as u16, viewport.0);
-            let height = std::cmp::min(self.contents.height() as u16, viewport.1);
-            self.size = (width, height);
+            self.size = Paragraph::new(&self.contents)
+                .wrap(Wrap { trim: false })
+                .required_size(viewport.0);
             self.viewport = viewport;
         }
         Some(self.size)

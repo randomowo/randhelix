@@ -16,6 +16,9 @@ mod test {
     }
 
     mod auto_pairs;
+    mod auto_reload;
+    #[cfg(feature = "git")]
+    mod blame;
     mod command_line;
     mod commands;
     mod completion;

@@ -205,6 +205,18 @@ impl EditorView {
             inline_diagnostic_config,
             config.end_of_line_diagnostics,
         ));
+        if is_focused && config.inline_blame {
+            let line = doc.text().char_to_line(primary_cursor);
+            if let Some(commit) = doc.blame_for_line(line) {
+                decorations.add_decoration(text_decorations::LineEndText {
+                    line,
+                    text: format!("{} · {}", commit.author, commit.summary),
+                    style: theme
+                        .try_get("ui.virtual.blame")
+                        .unwrap_or_else(|| theme.get("comment")),
+                });
+            }
+        }
         render_document(
             surface,
             inner,
@@ -1600,6 +1612,11 @@ impl Component for EditorView {
             Event::Mouse(event) => self.handle_mouse_event(event, &mut cx),
             Event::IdleTimeout => self.handle_idle_timeout(&mut cx),
             Event::FocusGained => {
+                if !self.terminal_focused && context.editor.config().inline_blame {
+                    for doc in context.editor.documents_mut() {
+                        doc.clear_blame();
+                    }
+                }
                 self.terminal_focused = true;
                 EventResult::Consumed(None)
             }
@@ -1645,6 +1662,23 @@ impl Component for EditorView {
 
         if use_bufferline {
             Self::render_bufferline(cx.editor, area.with_height(1), surface);
+        }
+
+        if config.inline_blame {
+            if let Some(view) = cx.editor.tree.try_get(cx.editor.tree.focus) {
+                let doc = doc_mut!(cx.editor, &view.doc);
+                if doc.path().is_some() {
+                    let trust_full = cx
+                        .editor
+                        .workspace_trust
+                        .query(
+                            doc.workspace_root(),
+                            helix_loader::workspace_trust::TrustQuery::Git,
+                        )
+                        .is_trusted();
+                    doc.update_blame(trust_full);
+                }
+            }
         }
 
         for (view, is_focused) in cx.editor.tree.views() {

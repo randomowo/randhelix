@@ -19,6 +19,9 @@ use helix_vcs::{DiffHandle, DiffProviderRegistry};
 use std::sync::OnceLock;
 use thiserror;
 
+mod blame;
+use blame::DocumentBlame;
+
 use ::parking_lot::Mutex;
 use serde::de::{self, Deserialize, Deserializer};
 use serde::Serialize;
@@ -123,6 +126,26 @@ pub struct DocumentSavedEvent {
 pub type DocumentSavedEventResult = Result<DocumentSavedEvent, anyhow::Error>;
 pub type DocumentSavedEventFuture = BoxFuture<'static, DocumentSavedEventResult>;
 
+#[derive(PartialEq, Eq)]
+struct DiskContents {
+    text: Rope,
+    has_bom: bool,
+    lossy_decode: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum ExternalChange {
+    Modified(DiskContents),
+    Missing,
+}
+
+pub(crate) enum AutoReload {
+    Unchanged,
+    Reloaded,
+    Conflict,
+    Missing,
+}
+
 #[derive(Debug)]
 pub struct SavePoint {
     /// The view this savepoint is associated with
@@ -201,6 +224,8 @@ pub struct Document {
     last_saved_time: SystemTime,
 
     last_saved_revision: usize,
+    last_saved_text: Option<Rope>,
+    last_external_change: Option<ExternalChange>,
     version: i32, // should be usize?
     pub(crate) modified_since_accessed: bool,
 
@@ -208,6 +233,7 @@ pub struct Document {
     pub(crate) language_servers: HashMap<LanguageServerName, Arc<Client>>,
 
     diff_handle: Option<DiffHandle>,
+    blame: Option<DocumentBlame>,
     version_control_head: Option<Arc<ArcSwap<Box<str>>>>,
 
     // when document was used for most-recent-used buffer picker
@@ -786,9 +812,12 @@ impl Document {
             savepoints: Vec::new(),
             last_saved_time: SystemTime::now(),
             last_saved_revision: 0,
+            last_saved_text: None,
+            last_external_change: None,
             modified_since_accessed: false,
             language_servers: HashMap::new(),
             diff_handle: None,
+            blame: None,
             config,
             version_control_head: None,
             focused_at: std::time::Instant::now(),
@@ -840,7 +869,8 @@ impl Document {
         encoding = encoding.or(editor_config.encoding);
 
         // Open the file if it exists, otherwise assume it is a new file (and thus empty).
-        let (rope, encoding, has_bom, lossy_decode) = if path.exists() {
+        let exists = path.exists();
+        let (rope, encoding, has_bom, lossy_decode) = if exists {
             let mut file = std::fs::File::open(path)?;
             from_reader(&mut file, encoding)?
         } else {
@@ -854,6 +884,9 @@ impl Document {
         let loader = syn_loader.load();
         let mut doc = Self::from(rope, Some((encoding, has_bom)), config, syn_loader);
         doc.lossy_decode = lossy_decode;
+        if exists {
+            doc.last_saved_text = Some(doc.text.clone());
+        }
 
         // set the path and try detecting the language
         doc.set_path(Some(path));
@@ -1098,6 +1131,12 @@ impl Document {
 
         let encoding_with_bom_info = (self.encoding, self.has_bom);
         let check_mtime = !force && self.path.as_ref() == Some(&path);
+        if check_mtime
+            && self.config.load().auto_reload
+            && matches!(self.last_external_change, Some(ExternalChange::Modified(_)))
+        {
+            bail!("file modified by an external process, use :w! to overwrite");
+        }
         let last_saved_time = self.last_saved_time;
 
         // We encode the file according to the `Document`'s encoding.
@@ -1357,41 +1396,143 @@ impl Document {
         provider_registry: &DiffProviderRegistry,
         trust_full: bool,
     ) -> Result<(), Error> {
-        let encoding = self.encoding;
-        let path = match self.path() {
-            None => return Ok(()),
-            Some(path) => match path.exists() {
-                true => path.to_owned(),
-                false => bail!("can't find file to reload from {:?}", self.display_name()),
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        if !path.exists() {
+            bail!("can't find file to reload from {:?}", self.display_name());
+        }
+        let (contents, modified) = self.read_disk_contents(&path)?;
+        self.apply_reload(
+            &path,
+            contents,
+            modified,
+            view,
+            provider_registry,
+            trust_full,
+        );
+        Ok(())
+    }
+
+    fn read_disk_contents(&self, path: &Path) -> Result<(DiskContents, SystemTime), Error> {
+        if !path.metadata()?.is_file() {
+            bail!("can't reload a non-regular file");
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A replacement with a FIFO between metadata and open must not block the editor.
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let mut file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            bail!("can't reload a non-regular file");
+        }
+        let modified = metadata.modified().unwrap_or_else(|_| SystemTime::now());
+        let (text, _, has_bom, lossy_decode) = from_reader(&mut file, Some(self.encoding))?;
+        Ok((
+            DiskContents {
+                text,
+                has_bom,
+                lossy_decode,
             },
+            modified,
+        ))
+    }
+
+    pub(crate) fn auto_reload(
+        &mut self,
+        view: &mut View,
+        provider_registry: &DiffProviderRegistry,
+        trust_full: bool,
+    ) -> Result<AutoReload, Error> {
+        let Some(path) = self.path.clone() else {
+            return Ok(AutoReload::Unchanged);
+        };
+        let (contents, modified) = match self.read_disk_contents(&path) {
+            Ok(contents) => contents,
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+            {
+                if self.last_saved_text.is_none()
+                    || self.last_external_change == Some(ExternalChange::Missing)
+                {
+                    return Ok(AutoReload::Unchanged);
+                }
+                self.last_external_change = Some(ExternalChange::Missing);
+                return Ok(AutoReload::Missing);
+            }
+            Err(error) => return Err(error),
         };
 
-        // Once we have a valid path we check if its readonly status has changed
-        self.detect_readonly();
+        if self.last_saved_text.as_ref() == Some(&contents.text)
+            && self.has_bom == contents.has_bom
+            && self.lossy_decode == contents.lossy_decode
+        {
+            self.last_external_change = None;
+            self.last_saved_time = modified;
+            self.detect_readonly();
+            return Ok(AutoReload::Unchanged);
+        }
 
-        let mut file = std::fs::File::open(&path)?;
-        let (rope, _, has_bom, lossy_decode) = from_reader(&mut file, Some(encoding))?;
-        self.has_bom = has_bom;
-        self.lossy_decode = lossy_decode;
+        if self.is_modified() {
+            let change = ExternalChange::Modified(contents);
+            if self.last_external_change.as_ref() == Some(&change) {
+                return Ok(AutoReload::Unchanged);
+            }
+            self.last_external_change = Some(change);
+            return Ok(AutoReload::Conflict);
+        }
+
+        self.apply_reload(
+            &path,
+            contents,
+            modified,
+            view,
+            provider_registry,
+            trust_full,
+        );
+        Ok(AutoReload::Reloaded)
+    }
+
+    fn apply_reload(
+        &mut self,
+        path: &Path,
+        contents: DiskContents,
+        modified: SystemTime,
+        view: &mut View,
+        provider_registry: &DiffProviderRegistry,
+        trust_full: bool,
+    ) {
+        self.ensure_view_init(view.id);
+        self.detect_readonly();
+        self.has_bom = contents.has_bom;
+        self.lossy_decode = contents.lossy_decode;
 
         // Calculate the difference between the buffer and source text, and apply it.
         // This is not considered a modification of the contents of the file regardless
         // of the encoding.
-        let transaction = helix_core::diff::compare_ropes(self.text(), &rope);
+        let transaction = helix_core::diff::compare_ropes(self.text(), &contents.text);
         self.apply(&transaction, view.id);
         self.append_changes_to_history(view);
         self.reset_modified();
-        self.pickup_last_saved_time();
+        self.last_saved_text = Some(self.text.clone());
+        self.last_saved_time = modified;
+        self.last_external_change = None;
         self.detect_indent_and_line_ending();
 
-        match provider_registry.get_diff_base(&path, trust_full) {
+        match provider_registry.get_diff_base(path, trust_full) {
             Some(diff_base) => self.set_diff_base(diff_base),
             None => self.diff_handle = None,
         }
 
-        self.version_control_head = provider_registry.get_current_head_name(&path, trust_full);
-
-        Ok(())
+        self.version_control_head = provider_registry.get_current_head_name(path, trust_full);
+        self.clear_blame();
     }
 
     /// Sets the [`Document`]'s encoding with the encoding correspondent to `label`.
@@ -1400,6 +1541,7 @@ impl Document {
             Encoding::for_label(label.as_bytes()).ok_or_else(|| anyhow!("unknown encoding"))?;
 
         self.encoding = encoding;
+        self.clear_blame();
 
         Ok(())
     }
@@ -1424,6 +1566,8 @@ impl Document {
         // if parent doesn't exist we still want to open the document
         // and error out when document is saved
         self.path = path;
+        self.last_external_change = None;
+        self.clear_blame();
 
         self.detect_readonly();
         self.pickup_last_saved_time();
@@ -1918,15 +2062,23 @@ impl Document {
     }
 
     /// Set the document's latest saved revision to the given one.
-    pub fn set_last_saved_revision(&mut self, rev: usize, save_time: SystemTime) {
+    pub fn mark_saved(&mut self, event: &DocumentSavedEvent) {
+        let DocumentSavedEvent {
+            revision,
+            save_time,
+            text,
+            ..
+        } = event;
         log::debug!(
             "doc {} revision updated {} -> {}",
             self.id,
             self.last_saved_revision,
-            rev
+            revision
         );
-        self.last_saved_revision = rev;
-        self.last_saved_time = save_time;
+        self.last_saved_revision = *revision;
+        self.last_saved_time = *save_time;
+        self.last_saved_text = Some(text.clone());
+        self.last_external_change = None;
         self.lossy_decode = false;
     }
 
@@ -2079,6 +2231,31 @@ impl Document {
 
     pub fn diff_handle(&self) -> Option<&DiffHandle> {
         self.diff_handle.as_ref()
+    }
+
+    pub fn update_blame(&mut self, trust_full: bool) {
+        if let Some(blame) = &self.blame {
+            if blame.trust_full == trust_full {
+                blame.update(&self.text);
+                return;
+            }
+        }
+        if let Some(path) = self.path.clone() {
+            self.blame = Some(DocumentBlame::new(
+                path,
+                trust_full,
+                self.encoding,
+                &self.text,
+            ));
+        }
+    }
+
+    pub fn clear_blame(&mut self) {
+        self.blame = None;
+    }
+
+    pub fn blame_for_line(&self, line: usize) -> Option<&helix_vcs::BlameCommit> {
+        self.blame.as_ref()?.line(&self.text, line)
     }
 
     /// Intialize/updates the differ for this document with a new base.

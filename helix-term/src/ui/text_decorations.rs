@@ -3,6 +3,7 @@ use std::cmp::Ordering;
 use helix_core::doc_formatter::FormattedGrapheme;
 use helix_core::Position;
 use helix_view::editor::CursorCache;
+use helix_view::theme::Style;
 
 use crate::ui::document::{LinePos, TextRenderer};
 
@@ -170,5 +171,90 @@ impl Decoration for Cursor<'_> {
             self.cache.set(Some(position));
         }
         usize::MAX
+    }
+}
+
+pub struct LineEndText {
+    pub line: usize,
+    pub text: String,
+    pub style: Style,
+}
+
+impl Decoration for LineEndText {
+    fn render_virt_lines(
+        &mut self,
+        renderer: &mut TextRenderer,
+        pos: LinePos,
+        virt_off: Position,
+    ) -> Position {
+        if pos.doc_line != self.line || !pos.last_visual_line {
+            return Position::default();
+        }
+
+        let width =
+            renderer.draw_eol_text(pos.visual_line, virt_off.col + 1, &self.text, self.style);
+        Position::new(0, width.map_or(0, |width| width + 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::document::render_text;
+    use arc_swap::ArcSwap;
+    use helix_core::{doc_formatter::TextFormat, syntax, text_annotations::TextAnnotations, Rope};
+    use helix_view::{editor::Config, graphics::Rect, Document, Theme};
+    use std::sync::Arc;
+    use tui::buffer::Buffer;
+
+    #[test]
+    fn line_end_text_follows_wrapped_text_and_fits_its_view() {
+        let doc = Document::from(
+            Rope::from("abcdef ghij\nother"),
+            None,
+            Arc::new(ArcSwap::from_pointee(Config::default())),
+            Arc::new(ArcSwap::from_pointee(syntax::Loader::default())),
+        );
+        let theme = Theme::default();
+        let mut surface = Buffer::empty(Rect::new(0, 0, 20, 3));
+        let mut renderer = TextRenderer::new(
+            &mut surface,
+            &doc,
+            &theme,
+            Position::default(),
+            Rect::new(3, 0, 13, 3),
+        );
+        let mut decorations = DecorationManager::default();
+        for text in ["D", "Blame text"] {
+            decorations.add_decoration(LineEndText {
+                line: 0,
+                text: text.into(),
+                style: Style::default(),
+            });
+        }
+        render_text(
+            &mut renderer,
+            doc.text().slice(..),
+            0,
+            &TextFormat {
+                soft_wrap: true,
+                viewport_width: 8,
+                wrap_indicator: "".into(),
+                ..TextFormat::default()
+            },
+            &TextAnnotations::default(),
+            None,
+            vec![],
+            &theme,
+            decorations,
+        );
+        let row = |y| {
+            (0..20)
+                .map(|x| surface[(x, y)].symbol.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(row(0).trim_end(), "   abcdef");
+        assert_eq!(row(1).trim_end(), "   ghij  D Blam…");
+        assert_eq!(row(2).trim_end(), "   other");
     }
 }

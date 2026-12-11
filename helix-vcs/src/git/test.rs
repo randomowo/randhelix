@@ -49,6 +49,42 @@ fn empty_git_repo() -> TempDir {
 }
 
 #[test]
+fn blame_maps_unsaved_lines_to_their_commits() {
+    let repo = empty_git_repo();
+    let file = repo.path().join("file.txt");
+    std::fs::write(&file, "first\nold\nlast\n").unwrap();
+    create_commit(repo.path(), true);
+    std::fs::write(&file, "first\nsecond\nlast\n").unwrap();
+    std::fs::write(repo.path().join("other.txt"), "also added\n").unwrap();
+    exec_git_cmd("add -A", repo.path());
+    exec_git_cmd("commit -m subject -m body", repo.path());
+
+    let blame = crate::Blame::load(&file, false, helix_core::encoding::UTF_8).unwrap();
+    let edited = helix_core::Rope::from("new\r\nfirst\r\nsecond\r\nchanged\r\n");
+    let lines = blame.map_lines(&edited);
+    assert_eq!(lines.get(0), None);
+    assert_eq!(lines.get(3), None);
+    assert_eq!(lines.get(4), None);
+    let first = blame.line(lines.get(1).unwrap()).unwrap();
+    let second = blame.line(lines.get(2).unwrap()).unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.summary, "message");
+    assert_eq!(second.author, "author");
+    assert_eq!(second.message, "subject\n\nbody\n");
+
+    let root_patch = first.patch(&file, false).unwrap();
+    assert!(root_patch.contains("Added file.txt"));
+    assert!(root_patch.contains("--- /dev/null\n+++ b/file.txt"));
+    assert!(root_patch.contains("+old"));
+
+    let patch = second.patch(&file, false).unwrap();
+    assert!(patch.contains("Modified file.txt"));
+    assert!(patch.contains("-old\n+second"));
+    assert!(patch.contains("Added other.txt"));
+    assert!(patch.contains("+also added"));
+}
+
+#[test]
 fn missing_file() {
     let temp_git = empty_git_repo();
     let file = temp_git.path().join("file.txt");

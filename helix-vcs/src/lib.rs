@@ -12,7 +12,10 @@ use std::{
 #[cfg(feature = "git")]
 mod git;
 
+mod blame;
 mod diff;
+
+pub use blame::{Blame, BlameCommit, BlameLines};
 
 pub use diff::{DiffHandle, Hunk};
 

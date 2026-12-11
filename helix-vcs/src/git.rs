@@ -17,7 +17,100 @@ use gix::status::{
 };
 use gix::{Commit, ObjectId, Repository, ThreadSafeRepository};
 
+use crate::blame::{line_count, Blame, BlameCommit, MAX_BLAME_BYTES, MAX_BLAME_LINES};
 use crate::FileChange;
+
+mod commit_patch;
+pub(crate) use commit_patch::commit_patch;
+
+pub(crate) fn blame(
+    file: &Path,
+    trust_full: bool,
+    encoding: &'static helix_core::encoding::Encoding,
+) -> Result<Blame> {
+    let file = gix::path::realpath(file).context("resolve file path")?;
+    let repo = open_repo(get_repo_dir(&file)?, trust_full)?.to_thread_local();
+    let Ok(head) = repo.head_commit() else {
+        return Ok(Blame::default());
+    };
+    let workdir = repo.workdir().context("repo has no worktree")?;
+    let relative_path = file.strip_prefix(workdir)?;
+    let Some(entry) = head.tree()?.lookup_entry_by_path(relative_path)? else {
+        return Ok(Blame::default());
+    };
+    if !matches!(
+        entry.mode().kind(),
+        EntryKind::Blob | EntryKind::BlobExecutable
+    ) {
+        return Ok(Blame::default());
+    }
+    let blob = repo.find_blob(entry.object_id())?;
+    anyhow::ensure!(
+        blob.data.len() <= MAX_BLAME_BYTES,
+        "file is too large for blame"
+    );
+    let (decoded, _, _) = encoding.decode(&blob.data);
+    let text = helix_core::Rope::from_str(&decoded);
+    let line_count = line_count(&text);
+    anyhow::ensure!(
+        line_count <= MAX_BLAME_LINES,
+        "file has too many lines for blame"
+    );
+    if line_count == 0 {
+        return Ok(Blame::default());
+    }
+
+    let path = gix::path::try_into_bstr(relative_path)?;
+    let outcome = repo.blame_file(path.as_ref(), head.id, Default::default())?;
+    let mut blame = Blame {
+        text,
+        lines: vec![usize::MAX; line_count],
+        ..Default::default()
+    };
+    let mut indices = std::collections::HashMap::new();
+    for entry in outcome.entries {
+        let lines = blame
+            .lines
+            .get_mut(entry.range_in_blamed_file())
+            .context("Git blame line boundaries differ from the editor")?;
+        let index = match indices.entry(entry.commit_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let commit = repo.find_commit(entry.key().to_owned())?;
+                let author = commit.author()?;
+                let index = blame.commits.len();
+                blame.commits.push(BlameCommit {
+                    id: commit.id.to_string(),
+                    author: display_commit_text(&author.name.to_str_lossy(), false),
+                    email: display_commit_text(&author.email.to_str_lossy(), false),
+                    date: author.time()?.format(gix::date::time::format::ISO8601)?,
+                    summary: display_commit_text(
+                        &commit.message()?.summary().to_str_lossy(),
+                        false,
+                    ),
+                    message: display_commit_text(&commit.message_raw()?.to_str_lossy(), true),
+                });
+                *entry.insert(index)
+            }
+        };
+        lines.fill(index);
+    }
+    anyhow::ensure!(
+        !blame.lines.contains(&usize::MAX),
+        "Git blame line boundaries differ from the editor"
+    );
+    Ok(blame)
+}
+
+fn display_commit_text(text: &str, multiline: bool) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\n' if multiline => ch,
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod test;

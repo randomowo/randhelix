@@ -415,6 +415,7 @@ impl MappableCommand {
         syntax_symbol_picker, "Open symbol picker from syntax information",
         lsp_or_syntax_symbol_picker, "Open symbol picker from LSP or syntax information",
         changed_file_picker, "Open changed file picker",
+        show_line_blame, "Show Git commit details for the current line",
         select_references_to_symbol_under_cursor, "Select symbol references",
         workspace_symbol_picker, "Open workspace symbol picker",
         syntax_workspace_symbol_picker, "Open workspace symbol picker from syntax information",
@@ -3480,6 +3481,96 @@ fn jumplist_picker(cx: &mut Context) {
         Some((meta.id.into(), Some((line, line))))
     });
     cx.push_layer(Box::new(overlaid(picker)));
+}
+
+fn line_blame_popup(
+    commit: &helix_vcs::BlameCommit,
+    patch: anyhow::Result<String>,
+) -> Popup<ui::Text> {
+    let changes = match patch {
+        Ok(patch) if patch.is_empty() => "No file changes".into(),
+        Ok(patch) => patch,
+        Err(err) => {
+            log::debug!("Could not load commit diff: {err:#}");
+            "Commit diff unavailable".into()
+        }
+    };
+    let contents = format!(
+        "commit {}\nAuthor: {} <{}>\nDate:   {}\n\n{}\n\nFile changes\n{}",
+        commit.id,
+        commit.author,
+        commit.email,
+        commit.date,
+        commit.message.trim_end_matches('\n'),
+        changes,
+    );
+    Popup::new("line-blame", ui::Text::new(contents)).auto_close(true)
+}
+
+fn show_line_blame(cx: &mut Context) {
+    let (view, doc) = current_ref!(cx.editor);
+    let line = doc
+        .selection(view.id)
+        .primary()
+        .cursor_line(doc.text().slice(..));
+    let Some(path) = doc.path().map(Path::to_owned) else {
+        cx.editor.set_status("Git blame requires a file");
+        return;
+    };
+    let trust_full = typed::doc_trust_full(cx.editor);
+    let encoding = doc.encoding();
+    let (view_id, doc_id, version) = (view.id, doc.id(), doc.version());
+    let mode = cx.editor.mode;
+    let cached_commit = doc.blame_for_line(line).cloned();
+    let text = doc.text().clone();
+    cx.jobs.callback(async move {
+        let (path, result) = tokio::task::spawn_blocking(move || {
+            let result = match cached_commit {
+                Some(commit) => Ok(Some(commit)),
+                None => helix_vcs::Blame::load(&path, trust_full, encoding).map(|blame| {
+                    let head_line = blame.map_lines(&text).get(line)?;
+                    blame.line(head_line).cloned()
+                }),
+            };
+            let result = result.map(|commit| {
+                commit.map(|commit| {
+                    let patch = commit.patch(&path, trust_full);
+                    (commit, patch)
+                })
+            });
+            (path, result)
+        })
+        .await?;
+        Ok(Callback::EditorCompositor(Box::new(
+            move |editor, compositor| {
+                if editor.tree.focus != view_id
+                    || editor.mode != mode
+                    || compositor.layer_count() != 1
+                {
+                    return;
+                }
+                let (view, doc) = current_ref!(editor);
+                if doc.id() != doc_id
+                    || doc.version() != version
+                    || doc.path() != Some(&path)
+                    || doc
+                        .selection(view.id)
+                        .primary()
+                        .cursor_line(doc.text().slice(..))
+                        != line
+                {
+                    return;
+                }
+                match result {
+                    Ok(Some((commit, patch))) => {
+                        compositor.replace_or_push("line-blame", line_blame_popup(&commit, patch))
+                    }
+                    Ok(None) => editor.set_status("This line has no commit yet"),
+                    Err(err) => editor.set_error(format!("Git blame: {err}")),
+                }
+            },
+        )))
+    });
 }
 
 fn changed_file_picker(cx: &mut Context) {

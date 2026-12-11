@@ -5,6 +5,7 @@ use helix_core::graphemes::{render_grapheme, Grapheme};
 use helix_core::str_utils::char_to_byte_idx;
 use helix_core::syntax::{self, HighlightEvent, Highlighter, OverlayHighlights};
 use helix_core::text_annotations::TextAnnotations;
+use helix_core::unicode::width::UnicodeWidthStr;
 use helix_core::{visual_offset_from_block, Position, RopeSlice};
 use helix_stdx::rope::RopeSliceExt;
 use helix_view::editor::{WhitespaceConfig, WhitespaceRenderValue};
@@ -21,6 +22,8 @@ pub struct LinePos {
     /// Indicates whether the given visual line
     /// is the first visual line of the given document line
     pub first_visual_line: bool,
+    /// Set for trailing decorations once the renderer reaches the document line's end.
+    pub last_visual_line: bool,
     /// The line index of the document line that contains the given visual line
     pub doc_line: usize,
     /// Vertical offset from the top of the inner view area
@@ -83,6 +86,7 @@ pub fn render_text(
 
     let mut last_line_pos = LinePos {
         first_visual_line: false,
+        last_visual_line: false,
         doc_line: usize::MAX,
         visual_line: u16::MAX,
     };
@@ -125,6 +129,7 @@ pub fn render_text(
             }
             last_line_pos = LinePos {
                 first_visual_line: grapheme.line_idx != last_line_pos.doc_line,
+                last_visual_line: false,
                 doc_line: grapheme.line_idx,
                 visual_line: grapheme.visual_pos.row as u16,
             };
@@ -157,6 +162,8 @@ pub fn render_text(
         decorations.decorate_grapheme(renderer, &grapheme);
 
         let virt = grapheme.is_virtual();
+        last_line_pos.last_visual_line =
+            !virt && (grapheme.raw == Grapheme::Newline || grapheme.source.is_eof());
         let grapheme_width = renderer.draw_grapheme(
             &grapheme,
             grapheme_style,
@@ -454,29 +461,28 @@ impl<'a> TextRenderer<'a> {
         self.surface.set_style(area, style);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_string_truncated(
+    /// Draw trailing text at a visual column and return its width within this view.
+    pub fn draw_eol_text(
         &mut self,
-        x: u16,
-        y: u16,
-        string: &str,
-        width: usize,
-        style: impl Fn(usize) -> Style, // Map a grapheme's string offset to a style
-        ellipsis: bool,
-        truncate_start: bool,
-    ) -> (u16, u16) {
-        let Some(surface_y) = self.surface_row(y) else {
-            return (x, y);
-        };
-        self.surface.set_string_truncated(
-            x,
-            surface_y,
-            string,
-            width,
-            style,
-            ellipsis,
-            truncate_start,
-        )
+        row: u16,
+        col: usize,
+        text: &str,
+        style: Style,
+    ) -> Option<usize> {
+        if !self.column_in_bounds(col, 1) {
+            return None;
+        }
+        let y = self.surface_row(row)?;
+        let x = self.viewport.x + (col - self.offset.col) as u16;
+        let width = usize::from(self.viewport.right() - x);
+        let truncated = text.width() > width;
+        let (end, _) = self
+            .surface
+            .set_stringn(x, y, text, width - usize::from(truncated), style);
+        if truncated {
+            self.surface.set_string(end, y, "…", style);
+        }
+        Some(usize::from(end - x) + usize::from(truncated))
     }
 }
 

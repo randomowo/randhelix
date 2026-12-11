@@ -91,6 +91,11 @@ fn setup_integration_logging() {
 }
 
 impl Application {
+    #[cfg(feature = "integration")]
+    pub fn terminal_buffer(&self) -> &tui::buffer::Buffer {
+        self.terminal.backend().buffer()
+    }
+
     pub fn new(
         args: Args,
         config: Config,
@@ -615,7 +620,7 @@ impl Application {
             doc_save_event.revision
         );
 
-        doc.set_last_saved_revision(doc_save_event.revision, doc_save_event.save_time);
+        doc.mark_saved(&doc_save_event);
 
         let lines = doc_save_event.text.len_lines();
         let size = doc_save_event.text.len_bytes();
@@ -664,6 +669,11 @@ impl Application {
             EditorEvent::DocumentSaved(event) => {
                 self.handle_document_write(event);
                 self.render().await;
+            }
+            EditorEvent::FilesChanged(ids) => {
+                if self.editor.reload_changed_files(ids) {
+                    self.render().await;
+                }
             }
             EditorEvent::ConfigEvent(event) => {
                 self.handle_config_events(event);

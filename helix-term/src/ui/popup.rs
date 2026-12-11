@@ -343,11 +343,11 @@ impl<T: Component> Component for Popup<T> {
         let border = usize::from(render_borders);
 
         let max_offset = child_height.saturating_sub(inner.height) as usize;
-        let half_page_size = (inner.height / 2) as usize;
+        let half_page_size = usize::from(inner.height / 2).max(1);
+        self.scroll_half_pages = self
+            .scroll_half_pages
+            .min(max_offset.div_ceil(half_page_size));
         let scroll = max_offset.min(self.scroll_half_pages * half_page_size);
-        self.scroll_half_pages = scroll
-            .checked_div(half_page_size)
-            .unwrap_or(self.scroll_half_pages);
         cx.scroll = Some(scroll);
         self.contents.render(inner, surface, cx);
 
