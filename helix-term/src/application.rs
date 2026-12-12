@@ -79,6 +79,8 @@ pub struct Application {
     lsp_progress: LspProgressMap,
 
     theme_mode: Option<theme::Mode>,
+    #[cfg(unix)]
+    program_resume: Option<crate::program_resume::ProgramResume>,
 }
 
 #[cfg(feature = "integration")]
@@ -191,6 +193,12 @@ impl Application {
                                 nr_of_files -= 1;
                                 continue;
                             }
+                            #[cfg(unix)]
+                            Err(err) if args.resume.is_some() => {
+                                warn!("Could not reopen {}: {err}", file.display());
+                                nr_of_files -= 1;
+                                continue;
+                            }
                             Err(err) => return Err(anyhow::anyhow!(err)),
                             // We can't open more than 1 buffer for 1 file, in this case we already have opened this file previously
                             Ok(doc_id) if old_id == Some(doc_id) => {
@@ -261,6 +269,8 @@ impl Application {
             jobs,
             lsp_progress: LspProgressMap::new(),
             theme_mode,
+            #[cfg(unix)]
+            program_resume: None,
         };
 
         Ok(app)
@@ -318,10 +328,21 @@ impl Application {
     {
         loop {
             if self.editor.should_close() {
+                #[cfg(unix)]
+                if let Some(mut resume) = self.program_resume.take() {
+                    if let Err(err) = resume.clear() {
+                        debug!("Could not clear program resume record: {err}");
+                    }
+                }
                 return false;
             }
 
             use futures_util::StreamExt;
+
+            #[cfg(unix)]
+            let resume_tick = crate::program_resume::ProgramResume::tick(&mut self.program_resume);
+            #[cfg(not(unix))]
+            let resume_tick = std::future::pending::<()>();
 
             tokio::select! {
                 biased;
@@ -330,6 +351,10 @@ impl Application {
                     if !self.handle_signals(signal).await {
                         return false;
                     };
+                }
+                () = resume_tick => {
+                    #[cfg(unix)]
+                    self.update_program_resume(false);
                 }
                 Some(event) = input_stream.next() => {
                     self.handle_terminal_events(event).await;
@@ -568,6 +593,8 @@ impl Application {
                 self.compositor.resize(area);
                 self.terminal.clear().expect("couldn't clear terminal");
 
+                #[cfg(unix)]
+                self.update_program_resume(true);
                 self.render().await;
             }
             signal::SIGUSR1 => {
@@ -1337,11 +1364,26 @@ impl Application {
         DummyEventStream
     }
 
+    #[cfg(unix)]
+    fn update_program_resume(&mut self, force_report: bool) {
+        if let Some(resume) = &mut self.program_resume {
+            if let Err(err) = resume.update(&self.editor, force_report) {
+                debug!("Could not update program resume record: {err}");
+            }
+        }
+    }
+
     pub async fn run<S>(&mut self, input_stream: &mut S) -> Result<i32, Error>
     where
         S: Stream<Item = std::io::Result<TerminalEvent>> + Unpin,
     {
         self.terminal.claim()?;
+
+        #[cfg(unix)]
+        {
+            self.program_resume = crate::program_resume::ProgramResume::detect();
+            self.update_program_resume(true);
+        }
 
         self.event_loop(input_stream).await;
 

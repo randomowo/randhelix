@@ -147,6 +147,7 @@ pub fn expand_shell<'a>(editor: &Editor, content: Cow<'a, str>) -> Result<Cow<'a
     let shell = &config.shell;
     let mut process = Command::new(&shell[0]);
     process
+        .env_remove(helix_stdx::env::OSC7577_TOKEN)
         .args(&shell[1..])
         .arg(content.as_ref())
         .stdin(Stdio::null())

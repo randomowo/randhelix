@@ -123,6 +123,7 @@ impl Client {
         let cmd = helix_stdx::env::which(cmd)?;
 
         let process = Command::new(cmd)
+            .env_remove(helix_stdx::env::OSC7577_TOKEN)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -174,6 +175,7 @@ impl Client {
         let port = Self::get_port().await.unwrap();
 
         let process = Command::new(cmd)
+            .env_remove(helix_stdx::env::OSC7577_TOKEN)
             .args(args)
             .args(port_format.replace("{}", &port.to_string()).split(' '))
             // silence messages

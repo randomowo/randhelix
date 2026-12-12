@@ -8,6 +8,8 @@ use std::{
 
 use std::sync::LazyLock;
 
+pub const OSC7577_TOKEN: &str = "OSC7577_TOKEN";
+
 // We keep the CWD as a static so that we can access it in places where we don't have access to the Editor
 static CWD: RwLock<Option<PathBuf>> = RwLock::new(None);
 

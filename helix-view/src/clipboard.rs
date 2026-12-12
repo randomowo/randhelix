@@ -136,6 +136,7 @@ mod external {
 
             fn is_exit_success(program: &str, args: &[&str]) -> bool {
                 std::process::Command::new(program)
+                    .env_remove(helix_stdx::env::OSC7577_TOKEN)
                     .args(args)
                     .output()
                     .ok()
@@ -430,6 +431,7 @@ mod external {
 
         #[allow(unused_mut)]
         let mut command_mut: &mut Command = command
+            .env_remove(helix_stdx::env::OSC7577_TOKEN)
             .args(cmd.args.iter().map(AsRef::as_ref))
             .stdin(stdin)
             .stdout(stdout)

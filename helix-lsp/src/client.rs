@@ -229,6 +229,7 @@ impl Client {
 
         let process = Command::new(cmd)
             .envs(server_environment)
+            .env_remove(helix_stdx::env::OSC7577_TOKEN)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

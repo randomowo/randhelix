@@ -21,6 +21,8 @@ use std::process::Stdio;
 
 use futures_util::Future;
 mod handlers;
+#[cfg(unix)]
+mod program_resume;
 
 use helix_stdx::Url;
 use ignore::DirEntry;
@@ -107,7 +109,9 @@ fn open_external_url_callback(
     async {
         for cmd in commands {
             let mut command: tokio::process::Command = cmd.into();
-            command.stdin(Stdio::null());
+            command
+                .stdin(Stdio::null())
+                .env_remove(helix_stdx::env::OSC7577_TOKEN);
             let output = match command.output().await {
                 Ok(output) => output,
                 Err(err) => {

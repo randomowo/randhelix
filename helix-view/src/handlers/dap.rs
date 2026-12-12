@@ -487,6 +487,7 @@ impl Editor {
                         };
 
                         let process = match std::process::Command::new(&config.command)
+                            .env_remove(helix_stdx::env::OSC7577_TOKEN)
                             .args(&config.args)
                             .args(&arguments.args)
                             .spawn()

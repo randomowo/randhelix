@@ -36,6 +36,19 @@ All shortcuts/keymaps can be found [in the documentation on the website](https:/
 - Multiple selections
 - Built-in language server support
 - Smart, incremental syntax highlighting and code editing via tree-sitter
+- [Program Resume (OSC 7577)](https://www.superlogical.com/rex/docs/build/program-resume) on Unix: supported terminals can reopen the working directory and named buffers at their recent cursor positions. Unsaved text and split layouts are not restored. Quitting the editor normally cancels the resume.
+
+## Enable Program Resume in Rex
+
+Rex receives resume reports automatically, but it does not restore `hx` without a [trust rule](https://www.superlogical.com/rex/docs/customize/resume-rules). Add this to `~/.config/rex/init.lua`, replacing the first entry with the absolute path to your installed RandHelix binary:
+
+```lua
+rex.set("resume.trust.randhelix", {
+  command = { "/absolute/path/to/hx", "--resume", rex.match.id { prefix = "session-" } },
+})
+```
+
+Run `rex config check` and `rex config reload`. To verify the rule, leave `hx` running in a Rex pane and run `rex block call -b <block-id> program_resume_records` from another pane. The `hx` record should be `trusted` and `chosen`.
 
 Although it's primarily a terminal-based editor, I am interested in exploring
 a custom renderer (similar to Emacs) using wgpu.

@@ -968,6 +968,7 @@ impl Document {
             };
 
             process
+                .env_remove(helix_stdx::env::OSC7577_TOKEN)
                 .args(args.iter().map(AsRef::as_ref))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

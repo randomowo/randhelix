@@ -6712,6 +6712,7 @@ async fn shell_impl_async(
 
     let mut process = Command::new(&shell[0]);
     process
+        .env_remove(helix_stdx::env::OSC7577_TOKEN)
         .args(&shell[1..])
         .arg(cmd)
         .stdout(Stdio::piped())
